@@ -1381,6 +1381,28 @@ void UTTableHandler::FetchHeapTupAndCheckResult(HeapTuple *expecTup, ItemPointer
     DstorePfreeExt(resTup);
 }
 
+HeapScanHandler &UTTableHandler::GetHeapScan(SnapshotData *snapshot)
+{
+    if (!m_heapScanHandler) {
+        m_heapScanHandler.reset(DstoreNew(m_utTableHandlerMemCxt)
+            HeapScanHandler(g_storageInstance, thrd, m_heapTestContext->tableRel));
+    }
+    (void)m_heapScanHandler->Begin(snapshot);
+    return *m_heapScanHandler;
+}
+
+RetStatus UTTableHandler::DeleteHeapTuple(ItemPointer heapCtid)
+{
+    HeapDeleteContext deleteContext;
+    deleteContext.ctid = *heapCtid;
+    deleteContext.needReturnTup = false;
+    deleteContext.snapshot = *thrd->GetActiveTransaction()->GetSnapshotData();
+    deleteContext.cid = thrd->GetActiveTransaction()->GetCurCid();
+
+    HeapDeleteHandler heapDelete(g_storageInstance, thrd, m_heapTestContext->tableRel);
+    return heapDelete.Delete(&deleteContext);
+}
+
 IndexTuple *UTTableHandler::GenerateSpecificIndexTuple(std::string rawData, ItemPointerData tid)
 {
     int dataLen = (int)strlen(rawData.c_str()) + 1;

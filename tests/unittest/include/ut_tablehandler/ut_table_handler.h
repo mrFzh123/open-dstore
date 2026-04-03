@@ -18,10 +18,12 @@
 #define DSTORE_UT_TABLE_HANDLER_H
 
 #include "ut_mock/ut_instance_mock.h"
+#include <memory>
 #include "catalog/dstore_typecache.h"
 #include "heap/dstore_heap_insert.h"
 #include "heap/dstore_heap_delete.h"
 #include "heap/dstore_heap_update.h"
+#include "heap/dstore_heap_scan.h"
 #include "index/dstore_btree_build.h"
 #include "index/dstore_btree_insert.h"
 #include "index/dstore_btree_delete.h"
@@ -148,6 +150,8 @@ public:
                                     SnapshotData *snapshot = INVALID_SNAPSHOT, bool alreadyStartXact = false);
     void BatchInsertHeapTupsAndCheckResult(HeapTuple **heapTuples, uint16 nTuples, ItemPointerData *ctids,
                                            SnapshotData *snapshot = INVALID_SNAPSHOT, bool alreadyXactStart = false);
+    HeapScanHandler &GetHeapScan(SnapshotData *snapshot);
+    RetStatus DeleteHeapTuple(ItemPointer heapCtid);
 
     static IndexTuple *GenerateSpecificIndexTuple(std::string rawData, ItemPointerData tid = INVALID_ITEM_POINTER);
     static Datum GenerateRandomDataByType(Form_pg_attribute attr);
@@ -242,6 +246,7 @@ public:
     BtreeTestContext *m_btreeTestContext;
     DstoreMemoryContext m_utTableHandlerMemCxt;
     bool m_allocated;
+    std::unique_ptr<HeapScanHandler> m_heapScanHandler;
 
 protected:
     void GetScanFuncByFnOid(ScanKey scanKey, Oid fnOid);

@@ -38,6 +38,8 @@ namespace DSTORE {
 
 static ConfigParserHandle *g_rootHandle{nullptr};
 
+bool g_btreeInternalOverlayCache = false;
+
 bool CheckParserGet(ErrorCode err, const char *name, RetStatus *ret)
 {
     if (unlikely(err != ERROR_SYS_OK)) {
@@ -120,6 +122,14 @@ static RetStatus ParseTenantStorageConfig(TenantConfig *tenantConfig)
         nRet = strcpy_s(tenantConfig->storageConfig.runlogVfsName, VFS_NAME_MAX_LEN, runlogVfsName);
         storage_securec_check(nRet, "\0", "\0");
     }
+
+    // Parse btree_internal_overlay_cache GUC
+    int btreeOverlayCache = 0;
+    ErrorCode err = ConfigParserGetIntValue(g_rootHandle, "btree_internal_overlay_cache", &btreeOverlayCache);
+    if (err == ERROR_SYS_OK) {
+        g_btreeInternalOverlayCache = (btreeOverlayCache != 0);
+    }
+    // If key is absent (err != ERROR_SYS_OK), keep default (false).
 
     return ret;
 }

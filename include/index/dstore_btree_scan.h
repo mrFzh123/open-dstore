@@ -253,6 +253,12 @@ private:
     void CopyCurToMarkBeforeStepPage();
     bool CheckCommittedTuple(BtrPage* page, IndexTuple *itup) const;
     bool IsUniqueTupleSearch();
+
+    // Overlay-aware child page descent.
+    // Returns cached BufDesc* on overlay hit, or reads from disk on miss/staleness.
+    // Populates overlay lazily on successful disk read of internal nodes.
+    BufferDesc *OverlayGetChildBuf(BufferDesc *parentBuf, BtrInternalOverlayNode *parentOverlay,
+                                   const PageId childPageId, uint16 childOffset);
 };
 }
 

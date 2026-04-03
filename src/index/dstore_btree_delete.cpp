@@ -445,6 +445,14 @@ RetStatus BtreeDelete::DeleteFromInternal(BufferDesc *internalBuf, OffsetNumber 
 
     /* Delete tuple by set deleted flag */
     m_delTuple = m_pagePayload.GetPage()->GetIndexTuple(m_delOffset);
+
+    /* Invalidate overlay cache for the child page being unlinked from this parent.
+     * After this tuple is deleted, the parent will no longer point to childPageId
+     * at this offset, so the overlay entry is stale. */
+    if (g_btreeInternalOverlayCache) {
+        OverlayInvalidateChild(internalBuf, m_delTuple->GetLowlevelIndexpageLink());
+    }
+
     m_delTuple->SetDeleted();
     m_pagePayload.GetPage()->SetTuplePrunable(true);
 

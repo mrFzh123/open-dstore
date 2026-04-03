@@ -18,6 +18,7 @@
 #ifndef TABLE_HANDLER_H
 #define TABLE_HANDLER_H
 #include <cstdint>
+#include <string>
 #include <atomic>
 #include <map>
 #include "securec.h"

@@ -1311,9 +1311,15 @@ RetStatus BtreeSplit::AddPageDownlinkToParent(BtrStack stack, bool isRoot)
     }
 
     /* Step 5. Insert downlink tuple into the parent */
+    PageId oldChildPageId = splitPagePayload.GetPageId();
     RetStatus ret = AddTupleToInternal(rightDownlink, rightDownlinkOffset,
                                        (stack == nullptr) ? nullptr : stack->parentStack, parentBuf, m_splitBuf);
     DstorePfree(rightDownlink);
+    if (ret == DSTORE_SUCC && g_btreeInternalOverlayCache) {
+        /* Invalidate the overlay entry for the old child page under this parent.
+         * The old child's BufDesc* is no longer valid for this position after split. */
+        OverlayInvalidateChild(parentBuf, oldChildPageId);
+    }
 
     return ret;
 }
@@ -1406,6 +1412,14 @@ RetStatus BtreeSplit::CreateNewInternalRoot()
     splitPage->GetLinkAndStatus()->SetRoot(false);
     UpdateChildSplitStatus(m_splitBuf);
     UNUSED_VARIABLE(m_bufMgr->MarkDirty(m_splitBuf));
+
+    /* Step 5a. Reset overlay cache since root has changed.
+     * Use atomic exchange to ensure concurrent traversals see either old overlay or nullptr.
+     * New root overlay builds lazily. */
+    if (g_btreeInternalOverlayCache) {
+        BtrInternalOverlayNode *oldRootOverlay = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
+        FreeOverlayNode(oldRootOverlay);
+    }
 
     /* Step 5. Record wal */
     /* Wal atomic group must not have began for internal pages */
