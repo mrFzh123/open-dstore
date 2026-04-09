@@ -47,7 +47,7 @@ void CommonPersistentHandler::Create(const char *filePath, void* obj, size_t siz
     if (m_init) {
         return;
     }
-    m_fd = open(filePath, O_RDWR | O_CREAT | O_APPEND, (S_IRUSR | S_IWUSR));
+    m_fd = open(filePath, O_RDWR | O_CREAT, (S_IRUSR | S_IWUSR));
     long nwrite = write(m_fd, obj, size);
     if (nwrite == -1) {
         assert(0);
@@ -71,7 +71,7 @@ void CommonPersistentHandler::Open(const char *filePath)
     }
     m_size = statBuf.st_size;
 
-    m_fd = open(filePath, O_RDWR | O_APPEND, (S_IRUSR | S_IWUSR));
+    m_fd = open(filePath, O_RDWR, (S_IRUSR | S_IWUSR));
     if (m_fd < 0) {
         perror(filePath);
         assert(0);
