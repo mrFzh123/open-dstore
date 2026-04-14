@@ -64,15 +64,15 @@ struct BtrOverlayNode {
     std::atomic<BtrOverlayNode *> child[];
 
     // Allocate a new overlay node with the given page type and `numChildSlots` slots.
-    // Uses DstorePalloc (current memory context).
-    static BtrOverlayNode *Allocate(BtrPageType type, uint16 numChildSlots)
+    // If ctx is provided, allocates from that context; otherwise uses DstorePalloc.
+    static BtrOverlayNode *Allocate(BtrPageType type, uint16 numChildSlots, DstoreMemoryContext ctx = nullptr)
     {
         // Layout: [pageType(BtrPageType)][m_childCount(uint16)][bufDesc][child[0]]...[child[N-1]]
         size_t totalSize = sizeof(BtrPageType) +
                            sizeof(uint16) +
                            sizeof(std::atomic<BufferDesc *>) +
                            numChildSlots * sizeof(std::atomic<BtrOverlayNode *>);
-        void *mem = DstorePalloc(totalSize);
+        void *mem = ctx ? DstoreMemoryContextAlloc(ctx, totalSize) : DstorePalloc(totalSize);
         if (STORAGE_VAR_NULL(mem)) {
             storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
             return nullptr;
@@ -359,6 +359,23 @@ public:
         return m_btrMetaCache->GetCreateXid();
     }
 
+    /* Overlay cache: root pointer with lock-free access.
+     * Persists across BtreeScan instances for the same index. */
+    BtrOverlayNode *GetRootOverlay() const
+    {
+        return m_rootOverlay.load(std::memory_order_acquire);
+    }
+
+    bool TryInstallRootOverlay(BtrOverlayNode *&expected, BtrOverlayNode *desired)
+    {
+        return m_rootOverlay.compare_exchange_strong(
+            expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    void OverlayTeardown();
+
+    DstoreMemoryContext GetMemoryContext() const { return m_ctx; }
+
     void RecordBtreeOperInLevel(BtreeOperType type, uint32 level);
 
 #ifdef DSTORE_COLLECT_INDEX_RECYCLE_INFO
@@ -381,6 +398,7 @@ private:
     DstoreMemoryContext m_ctx;
     Xid m_buildingXid; /* Only used when btree is under building, or has no root. Btree does not have a valid
                         * BtreeMeta in these cases to support the CreatedXid getting */
+    std::atomic<BtrOverlayNode *> m_rootOverlay;
 };
 
 class Btree : public BaseObject {
@@ -418,6 +436,9 @@ public:
     IndexInfo            *m_indexInfo;
     BtrScanKeyValues      m_scanKeyValues;
 
+    // Recursively frees an overlay subtree. Called from BtreeStorageMgr::OverlayTeardown and CreateNewInternalRoot.
+    static void FreeOverlayNode(BtrOverlayNode *node);
+
 protected:
     void SetScanKeyWithVals(BtrScanKeyValues *scanKeyValues);
 
@@ -451,18 +472,10 @@ protected:
 
     BufMgrInterface      *m_bufMgr;
 
-    std::atomic<BtrOverlayNode *> m_rootOverlay;  // Root of overlay cache (nullptr = cold start). Atomic for root-split safety.
-
-    // --- Overlay cache helpers ---
-    // Lookup child overlay by expected child pageId (linear scan of parent's pivot tuples).
-    BtrOverlayNode *OverlayLookupChild(BtrOverlayNode *parentOverlay,
-                                                const PageId expectedChildPageId) const;
     // Populate a child overlay entry after successful disk read.
     RetStatus OverlayPopulateChild(BtrOverlayNode *parentOverlay, uint16 childOff, BufferDesc *childBuf);
     // Invalidate the overlay entry for a child that has been replaced (split/merge).
     void OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildPageId);
-    // Teardown the overlay tree, freeing all nodes. Called from destructor.
-    void OverlayTeardown();
 
 protected:
     // Pin/UnpinBuffer are used by BtreeScan for overlay-aware descent.
@@ -482,9 +495,6 @@ protected:
             bufDesc->Unpin<false>();
         }
     }
-
-    // Recursively frees an overlay subtree. Called from OverlayTeardown and CreateNewInternalRoot.
-    static void FreeOverlayNode(BtrOverlayNode *node);
 
 private:
     RetStatus GetRootFromMetaCache(BufferDesc **bufDesc);

@@ -33,13 +33,13 @@ public:
     /* Check if root overlay is populated (non-null) */
     bool IsRootOverlayPopulated() const
     {
-        return m_rootOverlay.load(std::memory_order_acquire) != nullptr;
+        return GetBtreeSmgr()->GetRootOverlay() != nullptr;
     }
 
     /* Get the root overlay pointer for inspection */
-    BtrOverlayNode *GetRootOverlay() const
+    BtrOverlayNode *GetRootOverlayPtr() const
     {
-        return m_rootOverlay.load(std::memory_order_acquire);
+        return GetBtreeSmgr()->GetRootOverlay();
     }
 };
 
@@ -283,7 +283,7 @@ TEST_F(UTBtree, OverlayCacheCorrectnessAfterDeleteTest_level1)
 
 /*
  * Test: Cold-start — overlay is not populated when GUC is disabled.
- * Verifies m_rootOverlay stays nullptr after scanning with overlay disabled.
+ * Verifies overlay stays nullptr after scanning with overlay disabled.
  */
 TEST_F(UTBtree, OverlayCacheGucDisabledOverlayNotPopulated_level0)
 {
@@ -317,7 +317,7 @@ TEST_F(UTBtree, OverlayCacheGucDisabledOverlayNotPopulated_level0)
     txn->Commit();
 
     // Overlay should not be populated when GUC is disabled.
-    // Note: we cannot directly check m_rootOverlay here because IndexScanHandler
+    // Note: we cannot directly check the overlay root here because IndexScanHandler
     // does not expose the underlying Btree. This test verifies the scan itself
     // works correctly without the overlay (sanity check). The GUC toggle behavior
     // is verified indirectly via CorrectnessEquivalence test.
@@ -417,6 +417,76 @@ TEST_F(UTBtree, OverlayCacheBackwardScanTest_level0)
     indexScan.EndScan();
     txn->Commit();
 
+    EXPECT_GE(foundNum, rowNum / 2);
+
+    g_btreeInternalOverlayCache = originalOverlaySetting;
+}
+
+/*
+ * Test: Verify overlay cache persists across BtreeScan instances.
+ * With m_rootOverlay on BtreeStorageMgr, two sequential scans on the same
+ * index should share the overlay tree. The second scan should find the
+ * overlay already populated.
+ */
+TEST_F(UTBtree, OverlayCachePersistsAcrossScans_level0)
+{
+    bool originalOverlaySetting = g_btreeInternalOverlayCache;
+    g_btreeInternalOverlayCache = true;
+
+    int rowNum = 100;
+    m_utTableHandler->FillTableWithRandomData(rowNum);
+
+    int indexCols[] = {1, 2};
+    int numKeyAttrs = sizeof(indexCols) / sizeof(int);
+    m_utTableHandler->CreateIndex(indexCols, numKeyAttrs, false);
+
+    Transaction *txn = thrd->GetActiveTransaction();
+
+    /* First scan — should populate overlay lazily */
+    txn->Start();
+    txn->SetSnapshotCsn();
+
+    IndexScanHandler indexScan1;
+    indexScan1.InitIndexScanHandler(m_utTableHandler->GetIndexRel(),
+                                    m_utTableHandler->GetIndexInfo(),
+                                    numKeyAttrs, 0);
+    indexScan1.InitSnapshot(txn->GetSnapshot());
+    indexScan1.BeginScan();
+
+    bool found = false;
+    (void)indexScan1.GetNextTuple(ScanDirection::FORWARD_SCAN_DIRECTION, &found);
+    indexScan1.EndScan();
+    txn->Commit();
+
+    /* Verify overlay is populated after first scan (if tree has >1 level) */
+    BtreeStorageMgr *smgr = m_utTableHandler->GetIndexRel()->btreeSmgr;
+    bool overlayPopulated = (smgr->GetRootOverlay() != nullptr);
+
+    /* Second scan — overlay should already be populated */
+    txn->Start();
+    txn->SetSnapshotCsn();
+
+    IndexScanHandler indexScan2;
+    indexScan2.InitIndexScanHandler(m_utTableHandler->GetIndexRel(),
+                                    m_utTableHandler->GetIndexInfo(),
+                                    numKeyAttrs, 0);
+    indexScan2.InitSnapshot(txn->GetSnapshot());
+    indexScan2.BeginScan();
+
+    int foundNum = 0;
+    found = false;
+    while (STORAGE_FUNC_SUCC(indexScan2.GetNextTuple(ScanDirection::FORWARD_SCAN_DIRECTION, &found)) && found) {
+        foundNum++;
+    }
+    indexScan2.EndScan();
+    txn->Commit();
+
+    /* If overlay was populated after scan1, it must still be populated after scan2 */
+    if (overlayPopulated) {
+        EXPECT_TRUE(smgr->GetRootOverlay() != nullptr);
+    }
+
+    /* Overlay persistence should not affect correctness */
     EXPECT_GE(foundNum, rowNum / 2);
 
     g_btreeInternalOverlayCache = originalOverlaySetting;
