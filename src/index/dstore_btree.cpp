@@ -1451,7 +1451,7 @@ RetStatus Btree::GetFirstLeafPage(PageId &firstLeafPageId)
  * then returns the overlay entry at that offset.
  * Returns nullptr if not found or not yet populated.
  */
-BtrInternalOverlayNode *Btree::OverlayLookupChild(BtrInternalOverlayNode *parentOverlay,
+BtrOverlayNode *Btree::OverlayLookupChild(BtrOverlayNode *parentOverlay,
                                                   const PageId expectedChildPageId) const
 {
     if (parentOverlay == nullptr) {
@@ -1485,25 +1485,26 @@ BtrInternalOverlayNode *Btree::OverlayLookupChild(BtrInternalOverlayNode *parent
  * NOTE: If allocation fails, this function returns silently — the caller proceeds without
  * overlay caching for this child. This ensures the feature never causes a traversal failure.
  */
-RetStatus Btree::OverlayPopulateChild(BtrInternalOverlayNode *parentOverlay, uint16 childOff, BufferDesc *childBuf)
+RetStatus Btree::OverlayPopulateChild(BtrOverlayNode *parentOverlay, uint16 childOff, BufferDesc *childBuf)
 {
     if (parentOverlay == nullptr || childBuf == nullptr) {
         return DSTORE_FAIL;
     }
-    // Determine child count for the new overlay node
+    // Determine page type and child count for the new overlay node
     BtrPage *childPage = static_cast<BtrPage *>(childBuf->GetPage());
     BtrPageLinkAndStatus *linkAndStatus = childPage->GetLinkAndStatus();
-    bool isInternal = linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE);
+    BtrPageType pageType = linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE) ?
+                           BtrPageType::INTERNAL_PAGE : BtrPageType::LEAF_PAGE;
 
     uint16 numChildSlots = 0;
-    if (isInternal) {
+    if (pageType == BtrPageType::INTERNAL_PAGE) {
         OffsetNumber maxOff = childPage->GetMaxOffset();
         OffsetNumber firstOff = linkAndStatus->GetFirstDataOffset();
         numChildSlots = static_cast<uint16>(maxOff - firstOff + 1);
     }
-    // For leaf children (isInternal=false), numChildSlots=0 is fine — no further descent needed
+    // For LEAF_PAGE: numChildSlots=0, no children
 
-    BtrInternalOverlayNode *childOverlay = BtrInternalOverlayNode::Allocate(numChildSlots);
+    BtrOverlayNode *childOverlay = BtrOverlayNode::Allocate(pageType, numChildSlots);
     if (STORAGE_VAR_NULL(childOverlay)) {
         // Allocation failed — silently skip overlay population.
         // Traversal continues via the non-overlay disk read path.
@@ -1515,7 +1516,7 @@ RetStatus Btree::OverlayPopulateChild(BtrInternalOverlayNode *parentOverlay, uin
 }
 
 // Forward declaration for static helper (defined later in this file).
-static BtrInternalOverlayNode *FindOverlayNodeByPageId(BtrInternalOverlayNode *node, const PageId targetPageId);
+static BtrOverlayNode *FindOverlayNodeByPageId(BtrOverlayNode *node, const PageId targetPageId);
 
 /*
  * Invalidate the overlay entry for a child page under parentBuf.
@@ -1532,12 +1533,12 @@ void Btree::OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildP
         return;
     }
     // Load m_rootOverlay atomically (acquire semantics)
-    BtrInternalOverlayNode *rootOverlay = m_rootOverlay.load(std::memory_order_acquire);
+    BtrOverlayNode *rootOverlay = m_rootOverlay.load(std::memory_order_acquire);
     if (rootOverlay == nullptr) {
         return;
     }
 
-    BtrInternalOverlayNode *parentOverlay = FindOverlayNodeByPageId(rootOverlay, parentBuf->GetPageId());
+    BtrOverlayNode *parentOverlay = FindOverlayNodeByPageId(rootOverlay, parentBuf->GetPageId());
     if (parentOverlay == nullptr) {
         return;  // parent not in overlay (lazy population)
     }
@@ -1555,7 +1556,7 @@ void Btree::OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildP
             PageId childPageId = tuple->GetLowlevelIndexpageLink();
             if (childPageId == oldChildPageId) {
                 // Load old child before clearing, then free its subtree
-                BtrInternalOverlayNode *oldChild = parentOverlay->child[off - 1].load(std::memory_order_acquire);
+                BtrOverlayNode *oldChild = parentOverlay->child[off - 1].load(std::memory_order_acquire);
                 parentOverlay->child[off - 1].store(nullptr, std::memory_order_release);
                 FreeOverlayNode(oldChild);  // Recursively frees the old subtree
                 return;
@@ -1565,11 +1566,11 @@ void Btree::OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildP
 }
 
 // Plain recursive helper (NOT std::function — avoids heap allocation).
-void Btree::FreeOverlayNode(BtrInternalOverlayNode *node)
+void Btree::FreeOverlayNode(BtrOverlayNode *node)
 {
     if (node == nullptr) return;
     for (uint16 i = 0; i < node->m_childCount; ++i) {
-        BtrInternalOverlayNode *child = node->child[i].load(std::memory_order_relaxed);
+        BtrOverlayNode *child = node->child[i].load(std::memory_order_relaxed);
         FreeOverlayNode(child);
     }
     DstorePfree(static_cast<void *>(node));
@@ -1577,7 +1578,7 @@ void Btree::FreeOverlayNode(BtrInternalOverlayNode *node)
 
 // Plain recursive helper (NOT std::function — avoids heap allocation).
 // Defined at file scope because C++ does not allow function definitions inside function bodies.
-static BtrInternalOverlayNode *FindOverlayNodeByPageId(BtrInternalOverlayNode *node, const PageId targetPageId)
+static BtrOverlayNode *FindOverlayNodeByPageId(BtrOverlayNode *node, const PageId targetPageId)
 {
     if (node == nullptr) return nullptr;
     BufferDesc *nodeBuf = node->GetBufDesc();
@@ -1585,8 +1586,8 @@ static BtrInternalOverlayNode *FindOverlayNodeByPageId(BtrInternalOverlayNode *n
         return node;
     }
     for (uint16 i = 0; i < node->m_childCount; ++i) {
-        BtrInternalOverlayNode *child = node->child[i].load(std::memory_order_relaxed);
-        BtrInternalOverlayNode *found = FindOverlayNodeByPageId(child, targetPageId);
+        BtrOverlayNode *child = node->child[i].load(std::memory_order_relaxed);
+        BtrOverlayNode *found = FindOverlayNodeByPageId(child, targetPageId);
         if (found != nullptr) return found;
     }
     return nullptr;
@@ -1595,7 +1596,7 @@ static BtrInternalOverlayNode *FindOverlayNodeByPageId(BtrInternalOverlayNode *n
 void Btree::OverlayTeardown()
 {
     // Atomically swap m_rootOverlay with nullptr, then free the old tree.
-    BtrInternalOverlayNode *root = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
+    BtrOverlayNode *root = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
     FreeOverlayNode(root);
 }
 }

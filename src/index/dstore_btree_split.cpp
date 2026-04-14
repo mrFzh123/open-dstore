@@ -1417,7 +1417,7 @@ RetStatus BtreeSplit::CreateNewInternalRoot()
      * Use atomic exchange to ensure concurrent traversals see either old overlay or nullptr.
      * New root overlay builds lazily. */
     if (g_btreeInternalOverlayCache) {
-        BtrInternalOverlayNode *oldRootOverlay = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
+        BtrOverlayNode *oldRootOverlay = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
         FreeOverlayNode(oldRootOverlay);
     }
 

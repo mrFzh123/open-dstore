@@ -37,7 +37,7 @@ public:
     }
 
     /* Get the root overlay pointer for inspection */
-    BtrInternalOverlayNode *GetRootOverlay() const
+    BtrOverlayNode *GetRootOverlay() const
     {
         return m_rootOverlay.load(std::memory_order_acquire);
     }

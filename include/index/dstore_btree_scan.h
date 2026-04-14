@@ -257,7 +257,7 @@ private:
     // Overlay-aware child page descent.
     // Returns cached BufDesc* on overlay hit, or reads from disk on miss/staleness.
     // Populates overlay lazily on successful disk read of internal nodes.
-    BufferDesc *OverlayGetChildBuf(BufferDesc *parentBuf, BtrInternalOverlayNode *parentOverlay,
+    BufferDesc *OverlayGetChildBuf(BufferDesc *parentBuf, BtrOverlayNode *parentOverlay,
                                    const PageId childPageId, uint16 childOffset);
 };
 }

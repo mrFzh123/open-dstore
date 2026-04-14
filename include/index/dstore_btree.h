@@ -45,53 +45,56 @@
 namespace DSTORE {
 
 /*
- * BtrInternalOverlayNode: overlay cache node mirroring a single internal B-tree node.
+ * BtrOverlayNode: overlay cache node mirroring a single B-tree node (internal or leaf).
  * Holds a weak reference (BufDesc*) to the real buffer pool entry.
  * Children are indexed by offset number, matching pivot tuple ordering in the real page.
  * Concurrency: bufDesc pointer access is atomic (RCU-like). Child array uses atomic
  * stores for lazy population; no complex CAS loops needed.
  *
- * Layout: [m_childCount][bufDesc][child[0]][child[1]]...[child[N-1]]
+ * Layout: [pageType][m_childCount][bufDesc][child[0]][child[1]]...[child[N-1]]
  * Allocated as a single contiguous block via DstorePalloc.
  */
-struct BtrInternalOverlayNode {
-    uint16 m_childCount;  // Number of child slots (derived from parent page's pivot count)
-    std::atomic<BufferDesc *> bufDesc;  // Weak ref to real internal node's BufDesc
+struct BtrOverlayNode {
+    BtrPageType pageType;              // INTERNAL_PAGE or LEAF_PAGE
+    uint16 m_childCount;               // Number of child slots (0 for leaf)
+    std::atomic<BufferDesc *> bufDesc; // Weak ref to real B-tree node's BufDesc
 
     // Variable-size array: child[i] corresponds to the (i+1)-th pivot tuple's downlink.
-    // nullptr means not yet populated (lazy).
-    std::atomic<BtrInternalOverlayNode *> child[];
+    // nullptr means not yet populated (lazy). Empty for leaf nodes.
+    std::atomic<BtrOverlayNode *> child[];
 
-    // Allocate a new overlay node with `numChildSlots` slots.
+    // Allocate a new overlay node with the given page type and `numChildSlots` slots.
     // Uses DstorePalloc (current memory context).
-    static BtrInternalOverlayNode *Allocate(uint16 numChildSlots)
+    static BtrOverlayNode *Allocate(BtrPageType type, uint16 numChildSlots)
     {
-        // Layout: [m_childCount(uint16)][bufDesc][child[0]]...[child[N-1]]
-        size_t totalSize = sizeof(uint16) +
+        // Layout: [pageType(BtrPageType)][m_childCount(uint16)][bufDesc][child[0]]...[child[N-1]]
+        size_t totalSize = sizeof(BtrPageType) +
+                           sizeof(uint16) +
                            sizeof(std::atomic<BufferDesc *>) +
-                           numChildSlots * sizeof(std::atomic<BtrInternalOverlayNode *>);
+                           numChildSlots * sizeof(std::atomic<BtrOverlayNode *>);
         void *mem = DstorePalloc(totalSize);
         if (STORAGE_VAR_NULL(mem)) {
             storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
             return nullptr;
         }
-        BtrInternalOverlayNode *node = static_cast<BtrInternalOverlayNode *>(mem);
+        BtrOverlayNode *node = static_cast<BtrOverlayNode *>(mem);
+        node->pageType = type;
         node->m_childCount = numChildSlots;
         (void)new (&node->bufDesc) std::atomic<BufferDesc *>(nullptr);
         for (uint16 i = 0; i < numChildSlots; ++i) {
-            (void)new (&node->child[i]) std::atomic<BtrInternalOverlayNode *>(nullptr);
+            (void)new (&node->child[i]) std::atomic<BtrOverlayNode *>(nullptr);
         }
         return node;
     }
 
     // Set child at index `off` (1-based offset number).
-    inline void SetChild(uint16 off, BtrInternalOverlayNode *childNode)
+    inline void SetChild(uint16 off, BtrOverlayNode *childNode)
     {
         child[off - 1].store(childNode, std::memory_order_relaxed);
     }
 
     // Get child at index `off` (1-based). Returns nullptr if not yet populated.
-    inline BtrInternalOverlayNode *GetChild(uint16 off) const
+    inline BtrOverlayNode *GetChild(uint16 off) const
     {
         return child[off - 1].load(std::memory_order_acquire);
     }
@@ -107,9 +110,15 @@ struct BtrInternalOverlayNode {
     {
         return bufDesc.load(std::memory_order_acquire);
     }
+
+    // Returns true if this overlay node represents a leaf page.
+    inline bool IsLeaf() const
+    {
+        return pageType == BtrPageType::LEAF_PAGE;
+    }
 };
 
-// Global GUC: enable/disable the B-tree internal node overlay cache.
+// Global GUC: enable/disable the B-tree overlay cache (internal + leaf nodes).
 // Default: false (off). When false, all overlay operations become no-ops.
 extern bool g_btreeInternalOverlayCache;
 
@@ -442,14 +451,14 @@ protected:
 
     BufMgrInterface      *m_bufMgr;
 
-    std::atomic<BtrInternalOverlayNode *> m_rootOverlay;  // Root of internal node overlay cache (nullptr = cold start). Atomic for root-split safety.
+    std::atomic<BtrOverlayNode *> m_rootOverlay;  // Root of overlay cache (nullptr = cold start). Atomic for root-split safety.
 
     // --- Overlay cache helpers ---
     // Lookup child overlay by expected child pageId (linear scan of parent's pivot tuples).
-    BtrInternalOverlayNode *OverlayLookupChild(BtrInternalOverlayNode *parentOverlay,
+    BtrOverlayNode *OverlayLookupChild(BtrOverlayNode *parentOverlay,
                                                 const PageId expectedChildPageId) const;
-    // Populate a child overlay entry after successful disk read of an internal node.
-    RetStatus OverlayPopulateChild(BtrInternalOverlayNode *parentOverlay, uint16 childOff, BufferDesc *childBuf);
+    // Populate a child overlay entry after successful disk read.
+    RetStatus OverlayPopulateChild(BtrOverlayNode *parentOverlay, uint16 childOff, BufferDesc *childBuf);
     // Invalidate the overlay entry for a child that has been replaced (split/merge).
     void OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildPageId);
     // Teardown the overlay tree, freeing all nodes. Called from destructor.
@@ -475,7 +484,7 @@ protected:
     }
 
     // Recursively frees an overlay subtree. Called from OverlayTeardown and CreateNewInternalRoot.
-    static void FreeOverlayNode(BtrInternalOverlayNode *node);
+    static void FreeOverlayNode(BtrOverlayNode *node);
 
 private:
     RetStatus GetRootFromMetaCache(BufferDesc **bufDesc);

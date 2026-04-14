@@ -38,7 +38,7 @@ namespace DSTORE {
 
 static ConfigParserHandle *g_rootHandle{nullptr};
 
-bool g_btreeInternalOverlayCache = false;
+bool g_btreeInternalOverlayCache = true;
 
 bool CheckParserGet(ErrorCode err, const char *name, RetStatus *ret)
 {
