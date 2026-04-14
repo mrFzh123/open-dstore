@@ -2333,9 +2333,10 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
             BtrPageLinkAndStatus *childLinkAndStatus = childPageLoaded->GetLinkAndStatus();
             if (childLinkAndStatus->TestType(BtrPageType::INTERNAL_PAGE)) {
                 // Find the overlay node for the child we just descended to.
-                // Use the parent's overlay to look up the child overlay we just created/found.
-                BtrOverlayNode *childOverlay = (currOverlay != nullptr) ?
-                    OverlayLookupChild(currOverlay, childPage) : nullptr;
+                // O(1) direct access using childOffset from BinarySearchOnPage.
+                BtrOverlayNode *childOverlay = (currOverlay != nullptr &&
+                    childOffset >= 1 && childOffset <= currOverlay->m_childCount) ?
+                    currOverlay->GetChild(childOffset) : nullptr;
                 currOverlay = childOverlay;  // May be nullptr if not yet populated (race or lazy).
             } else {
                 // Reached a leaf — done with overlay descent.
@@ -2595,9 +2596,10 @@ BufferDesc *BtreeScan::OverlayGetChildBuf(BufferDesc *parentBuf, BtrOverlayNode 
         return ReleaseOldGetNewBuf(parentBuf, childPageId, LW_SHARED);
     }
 
-    // Try overlay lookup first
+    // Try overlay lookup first - O(1) direct access using childOffset from BinarySearchOnPage
     if (parentOverlay != nullptr) {
-        BtrOverlayNode *childOverlay = OverlayLookupChild(parentOverlay, childPageId);
+        BtrOverlayNode *childOverlay = (childOffset >= 1 && childOffset <= parentOverlay->m_childCount) ?
+            parentOverlay->GetChild(childOffset) : nullptr;
         if (childOverlay != nullptr) {
             BufferDesc *cachedBuf = childOverlay->GetBufDesc();
 
