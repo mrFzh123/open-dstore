@@ -50,7 +50,7 @@ namespace DSTORE {
  * VIP pages are immune to buffer pool eviction — no staleness or TOCTOU issues.
  * Children are indexed by offset number, matching pivot tuple ordering in the real page.
  *
- * Layout: [pageType][m_childCount][vipPage][vipPageId][child[0]]...[child[N-1]]
+ * Layout: [pageType][m_childCount][padding][vipPage][vipPageId][child[0]]...[child[N-1]]
  * Allocated as a single contiguous block via DstoreMemoryContextAlloc.
  */
 struct BtrOverlayNode {
@@ -67,11 +67,9 @@ struct BtrOverlayNode {
     // If ctx is provided, allocates from that context; otherwise uses DstorePalloc.
     static BtrOverlayNode *Allocate(BtrPageType type, uint16 numChildSlots, DstoreMemoryContext ctx = nullptr)
     {
-        // Layout: [pageType][m_childCount][vipPage][vipPageId][child[0]]...[child[N-1]]
-        size_t totalSize = sizeof(BtrPageType) +
-                           sizeof(uint16) +
-                           sizeof(BtrPage *) +
-                           sizeof(PageId) +
+        // Use offsetof to account for compiler-inserted padding between struct members.
+        // Manual field-by-field sizeof sum misses padding after m_childCount (2 bytes on 64-bit).
+        size_t totalSize = offsetof(BtrOverlayNode, child) +
                            numChildSlots * sizeof(std::atomic<BtrOverlayNode *>);
         void *mem = ctx ? DstoreMemoryContextAlloc(ctx, totalSize) : DstorePalloc(totalSize);
         if (STORAGE_VAR_NULL(mem)) {
@@ -393,7 +391,7 @@ private:
     DstoreMemoryContext m_ctx;
     Xid m_buildingXid; /* Only used when btree is under building, or has no root. Btree does not have a valid
                         * BtreeMeta in these cases to support the CreatedXid getting */
-    std::atomic<BtrOverlayNode *> m_rootOverlay;
+    std::atomic<BtrOverlayNode *> m_rootOverlay{nullptr};
 };
 
 class Btree : public BaseObject {
