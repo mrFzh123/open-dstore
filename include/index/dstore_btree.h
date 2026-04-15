@@ -45,19 +45,19 @@
 namespace DSTORE {
 
 /*
- * BtrOverlayNode: overlay cache node mirroring a single B-tree node (internal or leaf).
- * Holds a weak reference (BufDesc*) to the real buffer pool entry.
+ * BtrOverlayNode: overlay cache node mirroring a single B-tree internal node.
+ * Stores a VIP page data copy (BtrPage*) allocated from BtreeStorageMgr's memory context.
+ * VIP pages are immune to buffer pool eviction — no staleness or TOCTOU issues.
  * Children are indexed by offset number, matching pivot tuple ordering in the real page.
- * Concurrency: bufDesc pointer access is atomic (RCU-like). Child array uses atomic
- * stores for lazy population; no complex CAS loops needed.
  *
- * Layout: [pageType][m_childCount][bufDesc][child[0]][child[1]]...[child[N-1]]
- * Allocated as a single contiguous block via DstorePalloc.
+ * Layout: [pageType][m_childCount][vipPage][vipPageId][child[0]]...[child[N-1]]
+ * Allocated as a single contiguous block via DstoreMemoryContextAlloc.
  */
 struct BtrOverlayNode {
     BtrPageType pageType;              // INTERNAL_PAGE or LEAF_PAGE
     uint16 m_childCount;               // Number of child slots (0 for leaf)
-    std::atomic<BufferDesc *> bufDesc; // Weak ref to real B-tree node's BufDesc
+    BtrPage *vipPage;                  // VIP page data copy (never evicted). nullptr if not populated.
+    PageId vipPageId;                  // PageId corresponding to vipPage.
 
     // Variable-size array: child[i] corresponds to the (i+1)-th pivot tuple's downlink.
     // nullptr means not yet populated (lazy). Empty for leaf nodes.
@@ -67,10 +67,11 @@ struct BtrOverlayNode {
     // If ctx is provided, allocates from that context; otherwise uses DstorePalloc.
     static BtrOverlayNode *Allocate(BtrPageType type, uint16 numChildSlots, DstoreMemoryContext ctx = nullptr)
     {
-        // Layout: [pageType(BtrPageType)][m_childCount(uint16)][bufDesc][child[0]]...[child[N-1]]
+        // Layout: [pageType][m_childCount][vipPage][vipPageId][child[0]]...[child[N-1]]
         size_t totalSize = sizeof(BtrPageType) +
                            sizeof(uint16) +
-                           sizeof(std::atomic<BufferDesc *>) +
+                           sizeof(BtrPage *) +
+                           sizeof(PageId) +
                            numChildSlots * sizeof(std::atomic<BtrOverlayNode *>);
         void *mem = ctx ? DstoreMemoryContextAlloc(ctx, totalSize) : DstorePalloc(totalSize);
         if (STORAGE_VAR_NULL(mem)) {
@@ -80,7 +81,8 @@ struct BtrOverlayNode {
         BtrOverlayNode *node = static_cast<BtrOverlayNode *>(mem);
         node->pageType = type;
         node->m_childCount = numChildSlots;
-        (void)new (&node->bufDesc) std::atomic<BufferDesc *>(nullptr);
+        node->vipPage = nullptr;
+        node->vipPageId = INVALID_PAGE_ID;
         for (uint16 i = 0; i < numChildSlots; ++i) {
             (void)new (&node->child[i]) std::atomic<BtrOverlayNode *>(nullptr);
         }
@@ -99,17 +101,10 @@ struct BtrOverlayNode {
         return child[off - 1].load(std::memory_order_acquire);
     }
 
-    // Atomically update the bufDesc pointer. Used for staleness correction.
-    inline void UpdateBufDesc(BufferDesc *newBufDesc)
-    {
-        bufDesc.store(newBufDesc, std::memory_order_relaxed);
-    }
-
-    // Get the current bufDesc pointer atomically.
-    inline BufferDesc *GetBufDesc() const
-    {
-        return bufDesc.load(std::memory_order_acquire);
-    }
+    // VIP page accessors
+    inline bool HasVipPage() const { return vipPage != nullptr; }
+    inline BtrPage *GetVipPage() const { return vipPage; }
+    inline PageId GetVipPageId() const { return vipPageId; }
 
     // Returns true if this overlay node represents a leaf page.
     inline bool IsLeaf() const

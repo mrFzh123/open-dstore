@@ -399,6 +399,9 @@ void ThreadContext::ResetQueryMemory()
 
 void ThreadContext::ResetSmgrMemory()
 {
+    // WARNING: All BtreeStorageMgr/TableStorageMgr objects now allocate from
+    // MEMORY_CONTEXT_SMGR. Calling this while live SmgrObjects exist will
+    // cause use-after-free. Ensure all relations are destroyed first.
     if (m_memoryMgr != nullptr) {
         m_memoryMgr->reset_group_context(MEMORY_CONTEXT_SMGR);
     }

@@ -2247,48 +2247,75 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
     BtreePagePayload pagePayload;
     pagePayload.InitByBuffDesc(*leafBuf);
     CleanLastUsedInfo();
-    // Track the current overlay node. Starts at smgr root overlay (may be nullptr = cold start).
-    // Load atomically (acquire) for root-split safety.
     BtreeStorageMgr *smgr = GetBtreeSmgr();
     BtrOverlayNode *currOverlay = smgr->GetRootOverlay();
-    while (*leafBuf != INVALID_BUFFER_DESC) {
-        if (STORAGE_FUNC_FAIL(StepRightIfNeeded(leafBuf, LW_SHARED, strictlyGreaterThanKey))) {
-            if (*leafBuf != INVALID_BUFFER_DESC) {
-                m_bufMgr->UnlockAndRelease(*leafBuf);
+    bool usingVip = false;  // Tracks whether current position is from VIP page data (no BufDesc held)
+
+    while (true) {
+        BtrPage *page = nullptr;
+        PageId pageId;
+
+        if (usingVip && currOverlay != nullptr && currOverlay->HasVipPage()) {
+            // VIP path: use page data copy directly, no buffer pool interaction
+            page = currOverlay->GetVipPage();
+            pageId = currOverlay->GetVipPageId();
+            // Skip StepRightIfNeeded — overlay teardown handles structural changes (splits)
+        } else {
+            // Normal buffer pool path
+            if (STORAGE_FUNC_FAIL(StepRightIfNeeded(leafBuf, LW_SHARED, strictlyGreaterThanKey))) {
+                if (*leafBuf != INVALID_BUFFER_DESC) {
+                    m_bufMgr->UnlockAndRelease(*leafBuf);
+                }
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
             }
-            m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
-            return DSTORE_FAIL;
+            pagePayload.InitByBuffDesc(*leafBuf);
+            page = pagePayload.GetPage();
+            pageId = pagePayload.GetPageId();
         }
-        pagePayload.InitByBuffDesc(*leafBuf);
-        if (pagePayload.GetLinkAndStatus()->TestType(BtrPageType::LEAF_PAGE)) {
+
+        // Check if leaf
+        BtrPageLinkAndStatus *linkAndStatus = page->GetLinkAndStatus();
+        if (linkAndStatus->TestType(BtrPageType::LEAF_PAGE)) {
+            if (usingVip) {
+                // VIP path reached a leaf — read it from buffer pool
+                *leafBuf = ReadAndCheckBtrPage(pageId, LW_SHARED, m_bufMgr, GetPdbId());
+                if (STORAGE_VAR_NULL(*leafBuf)) {
+                    m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                    return DSTORE_FAIL;
+                }
+            }
             m_currentStatus.baseBufDesc = *leafBuf;
-            m_currentStatus.currPage = pagePayload.GetPageId();
-            m_currentStatus.lastUsedInfo.lastUsedPage = pagePayload.GetPageId();
+            m_currentStatus.currPage = (*leafBuf)->GetPageId();
+            m_currentStatus.lastUsedInfo.lastUsedPage = (*leafBuf)->GetPageId();
             m_currentStatus.lastUsedInfo.isValid = true;
-            StorageAssert(pagePayload.GetLinkAndStatus()->TestType(BtrPageType::LEAF_PAGE) &&
+            StorageAssert((*leafBuf)->GetPage() != nullptr &&
                           (*leafBuf != INVALID_BUFFER_DESC));
             return DSTORE_SUCC;
         }
-        m_currentStatus.lastUsedInfo.lastUsedParentPage = pagePayload.GetPageId();
+        m_currentStatus.lastUsedInfo.lastUsedParentPage = pageId;
 
-        // Lazy root overlay population: if root overlay doesn't exist yet and we're on the root internal page,
-        // allocate it now and store the root's BufDesc*.
+        // Lazy root overlay population
         if (currOverlay == nullptr && g_btreeInternalOverlayCache) {
-            BtrPageLinkAndStatus *rootLinkAndStatus = pagePayload.GetLinkAndStatus();
-            OffsetNumber rootMaxOff = pagePayload.GetPage()->GetMaxOffset();
-            OffsetNumber rootFirstOff = rootLinkAndStatus->GetFirstDataOffset();
+            OffsetNumber rootMaxOff = page->GetMaxOffset();
+            OffsetNumber rootFirstOff = linkAndStatus->GetFirstDataOffset();
             uint16 rootChildSlots = static_cast<uint16>(rootMaxOff - rootFirstOff + 1);
             BtrOverlayNode *rootOverlay = BtrOverlayNode::Allocate(BtrPageType::INTERNAL_PAGE, rootChildSlots,
                                                                   smgr->GetMemoryContext());
             if (!STORAGE_VAR_NULL(rootOverlay)) {
-                rootOverlay->UpdateBufDesc(*leafBuf);
-                // Atomically install: if root overlay was already set by another thread, discard ours.
+                // Allocate VIP page data for root
+                BtrPage *vipCopy = static_cast<BtrPage *>(
+                    DstoreMemoryContextAlloc(smgr->GetMemoryContext(), sizeof(BtrPage)));
+                if (!STORAGE_VAR_NULL(vipCopy)) {
+                    errno_t rc = memcpy_s(vipCopy, sizeof(BtrPage), page, sizeof(BtrPage));
+                    storage_securec_check(rc, "\0", "\0");
+                    rootOverlay->vipPage = vipCopy;
+                    rootOverlay->vipPageId = pageId;
+                }
                 BtrOverlayNode *expected = nullptr;
                 if (smgr->TryInstallRootOverlay(expected, rootOverlay)) {
                     currOverlay = rootOverlay;
                 } else {
-                    // Another thread created it first — free ours (the loser, has no children)
-                    // and use the installed one.
                     FreeOverlayNode(rootOverlay);
                     currOverlay = expected;
                 }
@@ -2296,19 +2323,21 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
         }
 
         /* Still on internal page. need to find a downlink to descend to */
-        OffsetNumber childOffset = BinarySearchOnPage(pagePayload.GetPage(), strictlyGreaterThanKey);
+        OffsetNumber childOffset = BinarySearchOnPage(page, strictlyGreaterThanKey);
         if (unlikely(StorageGetErrorCode() == COMMON_ERROR_FUNCTION_RETURN_NULL)) {
             ErrLog(DSTORE_ERROR, MODULE_INDEX,
                     ErrMsg("Failed to binary search btrPage(%d, %u) since compare function returns null.",
-                    pagePayload.GetPageId().m_fileId, pagePayload.GetPageId().m_blockId));
-            pagePayload.Drop(m_bufMgr, false);
+                    pageId.m_fileId, pageId.m_blockId));
+            if (!usingVip && *leafBuf != INVALID_BUFFER_DESC) {
+                m_bufMgr->UnlockAndRelease(*leafBuf);
+            }
             m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
             return DSTORE_FAIL;
         }
-        IndexTuple *childTuple = pagePayload.GetPage()->GetIndexTuple(childOffset);
+        IndexTuple *childTuple = page->GetIndexTuple(childOffset);
         if (unlikely(!childTuple->IsPivot())) {
             storage_set_error(INDEX_ERROR_TUPLE_DAMAGED);
-            Btree::DumpDamagedTuple(childTuple, pagePayload.GetPage(), childOffset);
+            Btree::DumpDamagedTuple(childTuple, page, childOffset);
             Xid btrCreateXid = GetBtreeSmgr()->GetMetaCreateXid();
             ErrLog(DSTORE_ERROR, MODULE_INDEX, ErrMsg("IndexTuple is damaged. pdb:%u, index(%s:%u), "
                 "createXid(%d, %lu), segment(%hu, %u), currXid(%d, %lu) ",
@@ -2316,33 +2345,50 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
                 static_cast<int>(btrCreateXid.m_zoneId), btrCreateXid.m_logicSlotId,
                 GetBtreeSmgr()->GetSegMetaPageId().m_fileId, GetBtreeSmgr()->GetSegMetaPageId().m_blockId,
                 static_cast<int>(thrd->GetCurrentXid().m_zoneId), thrd->GetCurrentXid().m_logicSlotId));
-            pagePayload.Drop(m_bufMgr, false);
+            if (!usingVip && *leafBuf != INVALID_BUFFER_DESC) {
+                m_bufMgr->UnlockAndRelease(*leafBuf);
+            }
             m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
             return DSTORE_FAIL;
         }
         PageId childPage = childTuple->GetLowlevelIndexpageLink();
 
-        *leafBuf = OverlayGetChildBuf(*leafBuf, currOverlay, childPage, childOffset);
-        if (STORAGE_VAR_NULL(*leafBuf)) {
-            m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
-            return DSTORE_FAIL;
-        }
+        // Get child overlay node (O(1) by childOffset)
+        BtrOverlayNode *childOverlay = (currOverlay != nullptr &&
+            childOffset >= 1 && childOffset <= currOverlay->m_childCount) ?
+            currOverlay->GetChild(childOffset) : nullptr;
 
-        // After successful descent, if child is internal, update currOverlay for next iteration.
-        if (*leafBuf != INVALID_BUFFER_DESC) {
+        // Decide how to move to child
+        if (childOverlay != nullptr && childOverlay->HasVipPage()) {
+            // Child in VIP — no buffer pool read needed
+            if (!usingVip && *leafBuf != INVALID_BUFFER_DESC) {
+                m_bufMgr->UnlockAndRelease(*leafBuf);
+                *leafBuf = INVALID_BUFFER_DESC;
+            }
+            currOverlay = childOverlay;
+            usingVip = true;
+        } else {
+            // Child not in VIP — read from buffer pool
+            if (usingVip) {
+                // Transition from VIP to buffer pool: no old BufDesc to release
+                *leafBuf = ReadAndCheckBtrPage(childPage, LW_SHARED, m_bufMgr, GetPdbId());
+            } else {
+                *leafBuf = OverlayGetChildBuf(*leafBuf, currOverlay, childPage, childOffset);
+            }
+            if (STORAGE_VAR_NULL(*leafBuf)) {
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
+            }
+
+            // Update overlay tracking for child
             BtrPage *childPageLoaded = static_cast<BtrPage *>((*leafBuf)->GetPage());
             BtrPageLinkAndStatus *childLinkAndStatus = childPageLoaded->GetLinkAndStatus();
             if (childLinkAndStatus->TestType(BtrPageType::INTERNAL_PAGE)) {
-                // Find the overlay node for the child we just descended to.
-                // O(1) direct access using childOffset from BinarySearchOnPage.
-                BtrOverlayNode *childOverlay = (currOverlay != nullptr &&
-                    childOffset >= 1 && childOffset <= currOverlay->m_childCount) ?
-                    currOverlay->GetChild(childOffset) : nullptr;
-                currOverlay = childOverlay;  // May be nullptr if not yet populated (race or lazy).
+                currOverlay = childOverlay;  // May be nullptr if not yet populated
             } else {
-                // Reached a leaf — done with overlay descent.
-                currOverlay = nullptr;
+                currOverlay = nullptr;  // Reached leaf — done with overlay descent
             }
+            usingVip = false;
         }
     }
 
@@ -2574,21 +2620,9 @@ void BtreeScan::GetProcessedScanKeyInfo(bool &keysConflictFlag, int &numberOfKey
 /*
  * Overlay-aware child page descent for BtreeScan.
  *
- * Algorithm:
- *   1. If GUC disabled: call ReleaseOldGetNewBuf (existing path)
- *   2. If overlay enabled:
- *        a. Lookup child in overlay by expected childPageId
- *        b. Validate: overlayNode->GetBufDesc()->GetPageId() == childPageId?
- *           YES (overlay hit):
- *              - Use cached BufDesc* directly
- *              - Unpin parentBuf (parent is no longer needed)
- *              - Return cached child BufDesc* (NOT pinned — weak ref)
- *           NO (miss or stale):
- *              - Fall through to disk read
- *   3. Disk read: call ReleaseOldGetNewBuf
- *   4. If child is internal and parent has overlay:
- *        a. Ensure parent overlay node exists (create root overlay if first internal)
- *        b. Populate child entry lazily via OverlayPopulateChild
+ * Reads child page from buffer pool and lazily populates overlay for internal children.
+ * VIP overlay hits are handled directly in SearchBtreeFromInternalPage, so this function
+ * is only called when the child is NOT in the VIP overlay.
  */
 BufferDesc *BtreeScan::OverlayGetChildBuf(BufferDesc *parentBuf, BtrOverlayNode *parentOverlay,
                                           const PageId childPageId, uint16 childOffset)
@@ -2597,47 +2631,17 @@ BufferDesc *BtreeScan::OverlayGetChildBuf(BufferDesc *parentBuf, BtrOverlayNode 
         return ReleaseOldGetNewBuf(parentBuf, childPageId, LW_SHARED);
     }
 
-    // Try overlay lookup — O(1) direct access using childOffset from BinarySearchOnPage
-    if (parentOverlay != nullptr) {
-        BtrOverlayNode *childOverlay = (childOffset >= 1 && childOffset <= parentOverlay->m_childCount) ?
-            parentOverlay->GetChild(childOffset) : nullptr;
-        if (childOverlay != nullptr) {
-            BufferDesc *cachedBuf = childOverlay->GetBufDesc();
-
-            // Step 1: Check bufDesc is not null (catches buffer eviction)
-            if (cachedBuf == nullptr) {
-                // miss — fall through to disk read
-            } else if (cachedBuf->GetPageId() != childPageId) {
-                // Step 2: Check pageId matches (catches most staleness)
-                // miss — fall through to disk read
-            } else {
-                // Step 3: Check page type matches (catches type changes during page reuse)
-                BtrPage *page = static_cast<BtrPage *>(cachedBuf->GetPage());
-                BtrPageLinkAndStatus *linkAndStatus = page->GetLinkAndStatus();
-                bool typeMatches = linkAndStatus->TestType(childOverlay->IsLeaf() ?
-                                                              BtrPageType::LEAF_PAGE :
-                                                              BtrPageType::INTERNAL_PAGE);
-                if (typeMatches) {
-                    // All checks passed — cache hit.
-                    UnpinBuffer(parentBuf);
-                    return cachedBuf;
-                }
-            }
-        }
-    }
-
-    // Overlay miss or stale: read from disk via existing path.
+    // Read child page from buffer pool
     BufferDesc *childBuf = ReleaseOldGetNewBuf(parentBuf, childPageId, LW_SHARED);
     if (STORAGE_VAR_NULL(childBuf)) {
         return INVALID_BUFFER_DESC;
     }
 
-    // If child is internal or leaf and we have a parent overlay, populate lazily.
+    // Populate overlay for internal children only (VIP page data copy)
     if (parentOverlay != nullptr) {
         BtrPage *childPage = static_cast<BtrPage *>(childBuf->GetPage());
         BtrPageLinkAndStatus *linkAndStatus = childPage->GetLinkAndStatus();
-        if (linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE) ||
-            linkAndStatus->TestType(BtrPageType::LEAF_PAGE)) {
+        if (linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE)) {
             (void)OverlayPopulateChild(parentOverlay, childOffset, childBuf);
         }
     }

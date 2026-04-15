@@ -122,8 +122,10 @@ bool BtreeStorageMgr::IsBtrSmgrValid(BufMgrInterface *bufMgr, Xid *createdXid)
 RetStatus BtreeStorageMgr::Init(const PageId segmentId, TablespaceId tablespaceId, DstoreMemoryContext context)
 {
     /*
-     * Store memory for SMGR inside instance-level MEMORY_CONTEXT_SMGR memory group
-     * SEGTODO: This is workaround. Change this to be session level MEMORY_CONTEXT_SMGR after supported
+     * Store memory for SMGR inside thread-level MEMORY_CONTEXT_SMGR memory group.
+     * Must NOT use session memory context (topMemCtx): upper layer CdeDestroySession
+     * destroys topMemCtx before ~cde_session_t() runs, causing use-after-free on
+     * BtreeStorageMgr and overlay cache nodes.
      */
     m_ctx = context;
     if (!IsGlobalTempIndex()) {
@@ -1451,7 +1453,8 @@ RetStatus Btree::GetFirstLeafPage(PageId &firstLeafPageId)
 
 /*
  * Populate a child overlay entry after successfully reading an internal child page from disk.
- * Allocates a new overlay node for the child and attaches it to the parent at childOff.
+ * Allocates a new overlay node with a VIP page data copy and attaches it to the parent at childOff.
+ * Only internal pages are cached — leaf pages are skipped.
  * NOTE: If allocation fails, this function returns silently — the caller proceeds without
  * overlay caching for this child. This ensures the feature never causes a traversal failure.
  */
@@ -1460,28 +1463,37 @@ RetStatus Btree::OverlayPopulateChild(BtrOverlayNode *parentOverlay, uint16 chil
     if (parentOverlay == nullptr || childBuf == nullptr) {
         return DSTORE_FAIL;
     }
-    // Determine page type and child count for the new overlay node
+    BtreeStorageMgr *smgr = GetBtreeSmgr();
     BtrPage *childPage = static_cast<BtrPage *>(childBuf->GetPage());
     BtrPageLinkAndStatus *linkAndStatus = childPage->GetLinkAndStatus();
-    BtrPageType pageType = linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE) ?
-                           BtrPageType::INTERNAL_PAGE : BtrPageType::LEAF_PAGE;
 
-    uint16 numChildSlots = 0;
-    if (pageType == BtrPageType::INTERNAL_PAGE) {
-        OffsetNumber maxOff = childPage->GetMaxOffset();
-        OffsetNumber firstOff = linkAndStatus->GetFirstDataOffset();
-        numChildSlots = static_cast<uint16>(maxOff - firstOff + 1);
-    }
-    // For LEAF_PAGE: numChildSlots=0, no children
-
-    BtrOverlayNode *childOverlay = BtrOverlayNode::Allocate(pageType, numChildSlots,
-                                                             GetBtreeSmgr()->GetMemoryContext());
-    if (STORAGE_VAR_NULL(childOverlay)) {
-        // Allocation failed — silently skip overlay population.
-        // Traversal continues via the non-overlay disk read path.
+    // Only cache internal pages — leaf pages are never cached in overlay
+    if (!linkAndStatus->TestType(BtrPageType::INTERNAL_PAGE)) {
         return DSTORE_SUCC;
     }
-    childOverlay->UpdateBufDesc(childBuf);
+
+    OffsetNumber maxOff = childPage->GetMaxOffset();
+    OffsetNumber firstOff = linkAndStatus->GetFirstDataOffset();
+    uint16 numChildSlots = static_cast<uint16>(maxOff - firstOff + 1);
+
+    BtrOverlayNode *childOverlay = BtrOverlayNode::Allocate(BtrPageType::INTERNAL_PAGE, numChildSlots,
+                                                             smgr->GetMemoryContext());
+    if (STORAGE_VAR_NULL(childOverlay)) {
+        return DSTORE_SUCC;
+    }
+
+    // Allocate VIP page data copy and copy from buffer pool
+    BtrPage *vipCopy = static_cast<BtrPage *>(
+        DstoreMemoryContextAlloc(smgr->GetMemoryContext(), sizeof(BtrPage)));
+    if (STORAGE_VAR_NULL(vipCopy)) {
+        DstorePfree(static_cast<void *>(childOverlay));
+        return DSTORE_SUCC;
+    }
+    errno_t rc = memcpy_s(vipCopy, sizeof(BtrPage), childPage, sizeof(BtrPage));
+    storage_securec_check(rc, "\0", "\0");
+
+    childOverlay->vipPage = vipCopy;
+    childOverlay->vipPageId = childBuf->GetPageId();
     parentOverlay->SetChild(childOff, childOverlay);
     return DSTORE_SUCC;
 }
@@ -1515,8 +1527,10 @@ void Btree::OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildP
     }
 
     // Find the child slot with oldChildPageId, load old child, then clear slot
-    BufferDesc *pBuf = parentOverlay->GetBufDesc();
-    BtrPage *parentPage = static_cast<BtrPage *>(pBuf->GetPage());
+    BtrPage *parentPage = parentOverlay->GetVipPage();
+    if (parentPage == nullptr) {
+        return;
+    }
     BtrPageLinkAndStatus *linkAndStatus = parentPage->GetLinkAndStatus();
     OffsetNumber maxOff = parentPage->GetMaxOffset();
     OffsetNumber firstOff = linkAndStatus->GetFirstDataOffset();
@@ -1544,6 +1558,9 @@ void Btree::FreeOverlayNode(BtrOverlayNode *node)
         BtrOverlayNode *child = node->child[i].load(std::memory_order_relaxed);
         FreeOverlayNode(child);
     }
+    if (node->vipPage != nullptr) {
+        DstorePfree(static_cast<void *>(node->vipPage));
+    }
     DstorePfree(static_cast<void *>(node));
 }
 
@@ -1552,8 +1569,7 @@ void Btree::FreeOverlayNode(BtrOverlayNode *node)
 static BtrOverlayNode *FindOverlayNodeByPageId(BtrOverlayNode *node, const PageId targetPageId)
 {
     if (node == nullptr) return nullptr;
-    BufferDesc *nodeBuf = node->GetBufDesc();
-    if (nodeBuf != nullptr && nodeBuf->GetPageId() == targetPageId) {
+    if (node->vipPageId == targetPageId) {
         return node;
     }
     for (uint16 i = 0; i < node->m_childCount; ++i) {

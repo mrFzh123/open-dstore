@@ -38,8 +38,8 @@ TableStorageMgr *CreateTableSmgr(DSTORE::PdbId pdbId, const TablespaceId tablesp
                                  const int fillfactor, DSTORE::TupleDesc tupDesc, const char persistenceMethod,
                                  bool enableLsc)
 {
-    DstoreMemoryContext context = ((!enableLsc) ?
-        thrd->GetSessionMemoryCtx() : thrd->m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_SMGR));
+    (void)enableLsc;
+    DstoreMemoryContext context = thrd->m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_SMGR);
     AutoMemCxtSwitch autoSwitch(context);
     TableStorageMgr *tableSmgr = DstoreNew(context)
         TableStorageMgr(pdbId, fillfactor, tupDesc, static_cast<RelationPersistence>(persistenceMethod));
@@ -81,8 +81,8 @@ void DestroyTableSmgr(TableStorageMgr *tableSmgr)
 BtreeStorageMgr *CreateBtreeSmgr(PdbId pdbId, const TablespaceId tablespaceId, const PageId segmentId,
                                  const int fillfactor, const char persistenceMethod, bool enableLsc)
 {
-    DstoreMemoryContext context = ((!enableLsc) ?
-        thrd->GetSessionMemoryCtx() : thrd->m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_SMGR));
+    (void)enableLsc;
+    DstoreMemoryContext context = thrd->m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_SMGR);
     BtreeStorageMgr *btreeSmgr = DstoreNew(context)
         BtreeStorageMgr(pdbId, fillfactor, static_cast<RelationPersistence>(persistenceMethod));
     if (STORAGE_VAR_NULL(btreeSmgr)) {

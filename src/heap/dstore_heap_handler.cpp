@@ -134,8 +134,10 @@ bool TableStorageMgr::IsGlobalTempTable() const
 RetStatus TableStorageMgr::Init(const PageId &segmentId, TablespaceId tablespaceId, DstoreMemoryContext context)
 {
     /*
-     * Store memory for SMGR inside instance-level MEMORY_CONTEXT_SMGR memory group
-     * SEG: This is workaround. Change this to be session level MEMORY_CONTEXT_SMGR after supported
+     * Store memory for SMGR inside thread-level MEMORY_CONTEXT_SMGR memory group.
+     * Must NOT use session memory context (topMemCtx): upper layer CdeDestroySession
+     * destroys topMemCtx before ~cde_session_t() runs, causing use-after-free on
+     * TableStorageMgr and its sub-allocations.
      */
     m_ctx = context;
     if (!IsGlobalTempTable()) {
