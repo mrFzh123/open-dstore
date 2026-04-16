@@ -259,7 +259,10 @@ TEST_F(UTBtree, OverlayCacheCorrectnessAfterDeleteTest_level1)
     indexScan2.EndScan();
     txn->Commit();
 
-    /* Third scan - should return fewer tuples after delete */
+    /* Third scan - should return fewer tuples after delete.
+     * Note: DeleteHeapTuple only removes heap tuples, not index entries.
+     * MVCC visibility makes deleted tuples invisible to the new snapshot,
+     * so FetchTuple returns nullptr for stale index entries — skip them. */
     txn->Start();
     txn->SetSnapshotCsn();
 
@@ -270,8 +273,19 @@ TEST_F(UTBtree, OverlayCacheCorrectnessAfterDeleteTest_level1)
     indexScan3.InitSnapshot(txn->GetSnapshot());
     indexScan3.BeginScan();
 
-    int foundNum3 = GetSatisfiedTupleNum(indexScan3, m_utTableHandler->GetHeapScan(txn->GetSnapshot()),
-                                        ScanDirection::FORWARD_SCAN_DIRECTION, false);
+    int foundNum3 = 0;
+    found = false;
+    HeapScanHandler &heapScan3 = m_utTableHandler->GetHeapScan(txn->GetSnapshot());
+    while (STORAGE_FUNC_SUCC(indexScan3.GetNextTuple(ScanDirection::FORWARD_SCAN_DIRECTION, &found)) && found) {
+        IndexScanDesc desc3 = indexScan3.GetScanDesc();
+        if (desc3->heapCtid != INVALID_ITEM_POINTER) {
+            HeapTuple *heapTuple = heapScan3.FetchTuple(desc3->heapCtid);
+            if (heapTuple != nullptr) {
+                foundNum3++;
+                DstorePfreeExt(heapTuple);
+            }
+        }
+    }
     indexScan3.EndScan();
     txn->Commit();
 

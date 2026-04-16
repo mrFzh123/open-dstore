@@ -155,6 +155,11 @@ void UTTableHandler::Destroy(UTTableHandler *utTableHandler)
         }
     }
 
+    /* Reset unique_ptr before deleting memory context — HeapScanHandler was
+       allocated from m_utTableHandlerMemCxt, so DstorePfree would access a
+       stale AllocSetContext after the context is gone. */
+    utTableHandler->m_heapScanHandler.reset();
+
     DstoreMemoryContext memCxt = utTableHandler->m_utTableHandlerMemCxt;
     DstoreMemoryContextDelete(memCxt);
     delete utTableHandler;
