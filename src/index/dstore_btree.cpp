@@ -43,15 +43,17 @@ BtreeStorageMgr::BtreeStorageMgr(PdbId pdbId, const int fillFactor, const Relati
       m_btrMetaPageId(INVALID_PAGE_ID),
       m_lastInsertionPageId(INVALID_PAGE_ID),
       m_btrMetaCache(nullptr),
+      m_metaCacheSeq(0),
       m_fillFactor(fillFactor == INVALID_INDEX_FILLFACTOR ? BTREE_DEFAULT_FILLFACTOR : fillFactor),
       m_persistenceMethod(persistenceMethod),
       m_ctx(nullptr),
-      m_buildingXid(INVALID_XID)
+      m_buildingXid(INVALID_XID),
+      m_overlayActiveReaders(0)
 {}
 
 BtreeStorageMgr::~BtreeStorageMgr()
 {
-    ReleaseMetaCache();
+    DestroyMetaCache();
     OverlayTeardown();
     if (m_segment != nullptr) {
         delete m_segment;
@@ -65,7 +67,25 @@ BtreeStorageMgr::~BtreeStorageMgr()
 void BtreeStorageMgr::OverlayTeardown()
 {
     BtrOverlayNode *root = m_rootOverlay.exchange(nullptr, std::memory_order_acq_rel);
+    if (root == nullptr) {
+        return;
+    }
+    WaitOverlayReadersDrain();
     Btree::FreeOverlayNode(root);
+}
+
+void BtreeStorageMgr::WaitOverlayReadersDrain()
+{
+    uint32_t spins = 0;
+    while (m_overlayActiveReaders.load(std::memory_order_acquire) > 0) {
+        SpinDelay();
+        if (++spins > 100000) {
+            ErrLog(DSTORE_WARNING, MODULE_INDEX,
+                ErrMsg("WaitOverlayReadersDrain: long wait, activeReaders=%u",
+                       m_overlayActiveReaders.load(std::memory_order_relaxed)));
+            spins = 0;
+        }
+    }
 }
 
 
@@ -1543,6 +1563,7 @@ void Btree::OverlayInvalidateChild(BufferDesc *parentBuf, const PageId oldChildP
                 // Load old child before clearing, then free its subtree
                 BtrOverlayNode *oldChild = parentOverlay->child[off - 1].load(std::memory_order_acquire);
                 parentOverlay->child[off - 1].store(nullptr, std::memory_order_release);
+                GetBtreeSmgr()->WaitOverlayReadersDrain();
                 FreeOverlayNode(oldChild);  // Recursively frees the old subtree
                 return;
             }

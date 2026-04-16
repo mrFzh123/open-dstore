@@ -36,6 +36,7 @@
 #include "wal/dstore_wal_write_context.h"
 #include "framework/dstore_instance.h"
 #include "errorcode/dstore_index_error_code.h"
+#include "lock/dstore_s_lock.h"
 
 #ifdef UT
 #define private public
@@ -112,7 +113,7 @@ struct BtrOverlayNode {
 };
 
 // Global GUC: enable/disable the B-tree overlay cache (internal + leaf nodes).
-// Default: false (off). When false, all overlay operations become no-ops.
+// Default: true. When false, all overlay operations become no-ops.
 extern bool g_btreeInternalOverlayCache;
 
 constexpr int PERCENTAGE_DIVIDER = 100;
@@ -182,6 +183,7 @@ struct BtrScanKeyValues {
 struct BtreePagePayload;
 
 class BtreeStorageMgr : public BaseObject {
+    friend class OverlayReadGuard;
 public:
     explicit BtreeStorageMgr(PdbId pdbId, const int fillFactor, const RelationPersistence persistenceMethod);
     ~BtreeStorageMgr();
@@ -226,16 +228,19 @@ public:
     {
         m_lastInsertionPageId = pageId;
     }
+    /* ---- m_btrMetaCache accessors (SeqLock-protected) ---- */
+
     inline bool HasMetaCache() const
     {
-        return m_btrMetaCache != nullptr;
+        return m_btrMetaCache != nullptr && (m_metaCacheSeq.load(std::memory_order_acquire) & 1) == 0;
     }
     inline PageId GetRootPageIdFromMetaCache() const
     {
-        if (m_btrMetaCache == nullptr) {
+        BtrMeta snapshot;
+        if (!ReadMetaCacheSeqLock(snapshot)) {
             return INVALID_PAGE_ID;
         }
-        return m_btrMetaCache->GetRootPageId();
+        return snapshot.GetRootPageId();
     }
     inline BufferDesc *GetLowestSinglePageDescFromCache() const
     {
@@ -243,41 +248,56 @@ public:
     }
     inline PageId GetLowestSinglePageIdFromMetaCache() const
     {
-        if (m_btrMetaCache == nullptr) {
+        BtrMeta snapshot;
+        if (!ReadMetaCacheSeqLock(snapshot)) {
             return INVALID_PAGE_ID;
         }
-        return m_btrMetaCache->GetLowestSinglePage();
+        return snapshot.GetLowestSinglePage();
     }
     inline uint32 GetRootLevelFromMetaCache() const
     {
-        if (unlikely(m_btrMetaCache == nullptr)) {
+        BtrMeta snapshot;
+        if (!ReadMetaCacheSeqLock(snapshot)) {
             return BTREE_HIGHEST_LEVEL;
         }
-        return m_btrMetaCache->GetRootLevel();
+        return snapshot.GetRootLevel();
     }
     inline uint32 GetLowestSingleLevelFromMetaCache() const
     {
-        if (unlikely(m_btrMetaCache == nullptr)) {
+        BtrMeta snapshot;
+        if (!ReadMetaCacheSeqLock(snapshot)) {
             return BTREE_HIGHEST_LEVEL;
         }
-        return m_btrMetaCache->GetLowestSinglePageLevel();
+        return snapshot.GetLowestSinglePageLevel();
     }
     inline RetStatus SetMetaCache(BtrMeta *btrMeta)
     {
-        ReleaseMetaCache();
-        if (STORAGE_VAR_NULL(m_ctx)) {
-            storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
-            ErrLog(DSTORE_ERROR, MODULE_INDEX, ErrMsg("SetMetaCache m_ctx is nullptr."));
-            return DSTORE_FAIL;
+        if (m_btrMetaCache == nullptr) {
+            /* First-time allocation — no concurrent readers yet */
+            if (STORAGE_VAR_NULL(m_ctx)) {
+                storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
+                ErrLog(DSTORE_ERROR, MODULE_INDEX, ErrMsg("SetMetaCache m_ctx is nullptr."));
+                return DSTORE_FAIL;
+            }
+            m_btrMetaCache = static_cast<BtrMeta *>(DstoreMemoryContextAlloc(m_ctx, sizeof(BtrMeta)));
+            if (STORAGE_VAR_NULL(m_btrMetaCache)) {
+                storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
+                ErrLog(DSTORE_ERROR, MODULE_INDEX, ErrMsg("Failed to allocate size %lu.", sizeof(BtrMeta)));
+                return DSTORE_FAIL;
+            }
+            error_t rc = memcpy_s(m_btrMetaCache, sizeof(BtrMeta), btrMeta, sizeof(BtrMeta));
+            storage_securec_check(rc, "\0", "\0");
+            std::atomic_thread_fence(std::memory_order_release);
+            m_metaCacheSeq.store(2, std::memory_order_release);
+            return DSTORE_SUCC;
         }
-        m_btrMetaCache = static_cast<BtrMeta *>(DstoreMemoryContextAlloc(m_ctx, sizeof(BtrMeta)));
-        if (STORAGE_VAR_NULL(m_btrMetaCache)) {
-            storage_set_error(INDEX_ERROR_MEMORY_ALLOC);
-            ErrLog(DSTORE_ERROR, MODULE_INDEX, ErrMsg("Failed to allocate size %lu.", sizeof(BtrMeta)));
-            return DSTORE_FAIL;
-        }
+        /* In-place update under SeqLock — pointer stays stable */
+        m_metaCacheSeq.fetch_add(1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
         error_t rc = memcpy_s(m_btrMetaCache, sizeof(BtrMeta), btrMeta, sizeof(BtrMeta));
         storage_securec_check(rc, "\0", "\0");
+        std::atomic_thread_fence(std::memory_order_release);
+        m_metaCacheSeq.fetch_add(1, std::memory_order_release);
         return DSTORE_SUCC;
     }
     inline void UpdateLowestSinglePageCache(BufferDesc *bufDesc)
@@ -293,8 +313,18 @@ public:
         if (m_btrMetaCache == nullptr) {
             return;
         }
+        /* Mark invalid — do NOT free memory (reused by next SetMetaCache) */
+        m_metaCacheSeq.store(1, std::memory_order_release);
+    }
+    inline void DestroyMetaCache() noexcept
+    {
+        /* Only called from destructor — no concurrent access */
+        if (m_btrMetaCache == nullptr) {
+            return;
+        }
         DstorePfree(m_btrMetaCache);
         m_btrMetaCache = nullptr;
+        m_metaCacheSeq.store(0, std::memory_order_relaxed);
     }
 #ifdef UT
     inline void SetMetaCacheLowestSinglePageId(PageId pageId)
@@ -334,22 +364,32 @@ public:
         if (unlikely(m_buildingXid != INVALID_XID)) {
             return m_buildingXid;
         }
-        if (unlikely(m_btrMetaCache == nullptr)) {
-            ErrLog(DSTORE_ERROR, MODULE_INDEX,
-                ErrMsg("m_btrMetaCache null metaPageId(%hu, %u)", m_segMetaPageId.m_fileId, m_segMetaPageId.m_blockId));
-            BufferDesc *btrMetaBuf = INVALID_BUFFER_DESC;
-            BtrMeta *btrMeta = GetBtrMeta(LW_SHARED, &btrMetaBuf);
-            StorageReleasePanic(btrMeta == nullptr, MODULE_INDEX, ErrMsg("Can not get btrMeta when GetMetaCreateXid."));
-            Xid metaCreateXid = btrMeta->GetCreateXid();
-            /* We don't care if meta cache set successful or not for now. */
-            (void)SetMetaCache(btrMeta);
-            BufMgrInterface *bufMgr =
-                IsGlobalTempIndex() ? thrd->GetTmpLocalBufMgr() : g_storageInstance->GetBufferMgr();
-            bufMgr->UnlockAndRelease(btrMetaBuf);
-            PrintBackTrace();
-            return metaCreateXid;
+        /* Try single SeqLock read attempt */
+        if (m_btrMetaCache != nullptr) {
+            uint64_t seq1 = m_metaCacheSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1) == 0) {
+                Xid cachedXid = m_btrMetaCache->GetCreateXid();
+                std::atomic_thread_fence(std::memory_order_acquire);
+                uint64_t seq2 = m_metaCacheSeq.load(std::memory_order_acquire);
+                if (seq1 == seq2) {
+                    return cachedXid;
+                }
+            }
         }
-        return m_btrMetaCache->GetCreateXid();
+        /* Cache empty, invalidated, or write in progress — fall back to disk */
+        ErrLog(DSTORE_ERROR, MODULE_INDEX,
+            ErrMsg("m_btrMetaCache null metaPageId(%hu, %u)", m_segMetaPageId.m_fileId, m_segMetaPageId.m_blockId));
+        BufferDesc *btrMetaBuf = INVALID_BUFFER_DESC;
+        BtrMeta *btrMeta = GetBtrMeta(LW_SHARED, &btrMetaBuf);
+        StorageReleasePanic(btrMeta == nullptr, MODULE_INDEX, ErrMsg("Can not get btrMeta when GetMetaCreateXid."));
+        Xid metaCreateXid = btrMeta->GetCreateXid();
+        /* We don't care if meta cache set successful or not for now. */
+        (void)SetMetaCache(btrMeta);
+        BufMgrInterface *bufMgr =
+            IsGlobalTempIndex() ? thrd->GetTmpLocalBufMgr() : g_storageInstance->GetBufferMgr();
+        bufMgr->UnlockAndRelease(btrMetaBuf);
+        PrintBackTrace();
+        return metaCreateXid;
     }
 
     /* Overlay cache: root pointer with lock-free access.
@@ -367,6 +407,18 @@ public:
 
     void OverlayTeardown();
 
+    /* Overlay reader accounting — called by OverlayReadGuard */
+    inline void EnterOverlayRead()
+    {
+        m_overlayActiveReaders.fetch_add(1, std::memory_order_acquire);
+    }
+    inline void ExitOverlayRead()
+    {
+        m_overlayActiveReaders.fetch_sub(1, std::memory_order_release);
+    }
+    /* Spin until all active overlay readers finish — called by writers before freeing nodes */
+    void WaitOverlayReadersDrain();
+
     DstoreMemoryContext GetMemoryContext() const { return m_ctx; }
 
     void RecordBtreeOperInLevel(BtreeOperType type, uint32 level);
@@ -383,15 +435,71 @@ protected:
     BtreeStorageMgr(const BtreeStorageMgr &) = delete;
     BtreeStorageMgr &operator=(const BtreeStorageMgr &) = delete;
 private:
+    /* SeqLock read helper: snapshot m_btrMetaCache into outMeta.
+     * Returns true if a consistent snapshot was obtained. */
+    inline bool ReadMetaCacheSeqLock(BtrMeta &outMeta) const
+    {
+        if (m_btrMetaCache == nullptr) {
+            return false;
+        }
+        for (int retry = 0; retry < 64; ++retry) {
+            uint64_t seq1 = m_metaCacheSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1) != 0) {
+                SpinDelay();
+                continue;
+            }
+            error_t rc = memcpy_s(&outMeta, sizeof(BtrMeta), m_btrMetaCache, sizeof(BtrMeta));
+            storage_securec_check(rc, "\0", "\0");
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint64_t seq2 = m_metaCacheSeq.load(std::memory_order_acquire);
+            if (seq1 == seq2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     PageId m_btrMetaPageId;
     PageId m_lastInsertionPageId;
     BtrMeta *m_btrMetaCache;
+    std::atomic<uint64_t> m_metaCacheSeq{0};  /* SeqLock: even=stable, odd=writing/invalidated */
     int m_fillFactor;
     const RelationPersistence m_persistenceMethod;
     DstoreMemoryContext m_ctx;
     Xid m_buildingXid; /* Only used when btree is under building, or has no root. Btree does not have a valid
                         * BtreeMeta in these cases to support the CreatedXid getting */
     std::atomic<BtrOverlayNode *> m_rootOverlay{nullptr};
+    std::atomic<uint32_t> m_overlayActiveReaders{0};  /* Active overlay traversal count */
+};
+
+/*
+ * OverlayReadGuard: RAII guard for safe overlay tree traversal.
+ * Increments active reader count on construction, decrements on destruction
+ * (all exit paths including early returns). Ensures OverlayTeardown waits
+ * for in-progress traversals to complete before freeing overlay nodes.
+ */
+class OverlayReadGuard {
+public:
+    explicit OverlayReadGuard(BtreeStorageMgr *smgr) : m_smgr(smgr)
+    {
+        if (m_smgr != nullptr) {
+            m_smgr->EnterOverlayRead();
+        }
+    }
+    ~OverlayReadGuard()
+    {
+        if (m_smgr != nullptr) {
+            m_smgr->ExitOverlayRead();
+        }
+    }
+    OverlayReadGuard(const OverlayReadGuard &) = delete;
+    OverlayReadGuard &operator=(const OverlayReadGuard &) = delete;
+    OverlayReadGuard(OverlayReadGuard &&other) noexcept : m_smgr(other.m_smgr)
+    {
+        other.m_smgr = nullptr;
+    }
+private:
+    BtreeStorageMgr *m_smgr;
 };
 
 class Btree : public BaseObject {

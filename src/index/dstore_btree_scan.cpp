@@ -2248,6 +2248,7 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
     pagePayload.InitByBuffDesc(*leafBuf);
     CleanLastUsedInfo();
     BtreeStorageMgr *smgr = GetBtreeSmgr();
+    OverlayReadGuard overlayGuard(g_btreeInternalOverlayCache ? smgr : nullptr);
     BtrOverlayNode *currOverlay = smgr->GetRootOverlay();
     bool usingVip = false;  // Tracks whether current position is from VIP page data (no BufDesc held)
 
