@@ -69,6 +69,7 @@
 #include "framework/dstore_instance.h"
 #include "lock/dstore_lock_datatype.h"
 #include "buffer/dstore_buf.h"
+#include "buffer/dstore_vip_buffer.h"
 
 namespace DSTORE {
 
@@ -1862,11 +1863,33 @@ RetStatus StorageInstance::BufMgrInit()
         delete m_bufMgr;
         return DSTORE_FAIL;
     }
+    /* Initialize VIP Buffer for B-tree non-leaf nodes */
+    {
+        AutoMemCxtSwitch vipAutoSwitch(m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_BUFFER));
+        g_vipBuffer = DstoreNew(m_memoryMgr->GetGroupContext(MEMORY_CONTEXT_BUFFER)) VipBuffer();
+        if (STORAGE_VAR_NULL(g_vipBuffer)) {
+            ErrLog(DSTORE_ERROR, MODULE_FRAMEWORK, ErrMsg("Failed to allocate VIP buffer."));
+            storage_set_error(FRAMEWORK_ERROR_OUT_OF_MEMORY);
+            return DSTORE_FAIL;
+        }
+        if (STORAGE_FUNC_FAIL(g_vipBuffer->Init())) {
+            delete g_vipBuffer;
+            g_vipBuffer = nullptr;
+            return DSTORE_FAIL;
+        }
+    }
     return DSTORE_SUCC;
 }
 
 void StorageInstance::BufMgrDestroy()
 {
+    /* Destroy VIP Buffer */
+    if (likely(g_vipBuffer != nullptr)) {
+        g_vipBuffer->FlushAllDirtyPages();
+        g_vipBuffer->Destroy();
+        delete g_vipBuffer;
+        g_vipBuffer = nullptr;
+    }
     if (likely(m_bufMgr != nullptr)) {
         m_bufMgr->Destroy();
         delete m_bufMgr;

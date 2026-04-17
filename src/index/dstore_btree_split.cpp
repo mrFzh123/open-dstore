@@ -36,6 +36,7 @@
 #include "wal/dstore_wal_write_context.h"
 #include "index/dstore_btree_perf_unit.h"
 #include "fault_injection/fault_injection.h"
+#include "buffer/dstore_vip_buffer.h"
 
 namespace DSTORE {
 
@@ -857,6 +858,20 @@ RetStatus BtreeSplit::SplitPage(IndexTuple *insTuple, OffsetNumber insOff, Buffe
     insOffOnPage = splitCxt.insertOff; /* Record the actual insert offset on page for later undo record generation */
     splitCxt.insertOff = insOff; /* Restore the original insert offset for later wal record generation */
 
+    /* Register new right page in VIP buffer if splitting an internal page */
+    if (!splitLinkStat->TestType(BtrPageType::LEAF_PAGE) && g_vipBuffer != nullptr) {
+        BufferDesc* vipDesc = g_vipBuffer->AllocSlot();
+        if (vipDesc != INVALID_BUFFER_DESC) {
+            vipDesc->bufTag = BufferTag(GetPdbId(), m_newRightBuf->GetPageId());
+            errno_t rc = memcpy_s(vipDesc->bufBlock, BLCKSZ,
+                m_newRightBuf->bufBlock, BLCKSZ);
+            storage_securec_check(rc, "\0", "\0");
+            GsAtomicWriteU64(&vipDesc->state,
+                Buffer::BUF_VALID | Buffer::BUF_TAG_VALID);
+            g_vipBuffer->HashTableInsertCAS(m_newRightBuf->GetPageId(), vipDesc);
+        }
+    }
+
     /* Step 4. Update child's split status if splitting internal page */
     UpdateChildSplitStatus(childBuf);
 
@@ -1390,6 +1405,20 @@ RetStatus BtreeSplit::CreateNewInternalRoot()
     DstorePfree(leftDownlink);
     DstorePfree(rightDownlink);
     StorageAssert(newRoot.GetPage()->CheckSanity());
+
+    /* Register new internal root page in VIP buffer */
+    if (g_vipBuffer != nullptr) {
+        BufferDesc* vipDesc = g_vipBuffer->AllocSlot();
+        if (vipDesc != INVALID_BUFFER_DESC) {
+            vipDesc->bufTag = BufferTag(GetPdbId(), newRoot.GetPageId());
+            errno_t rc = memcpy_s(vipDesc->bufBlock, BLCKSZ,
+                newRoot.GetBuffDesc()->bufBlock, BLCKSZ);
+            storage_securec_check(rc, "\0", "\0");
+            GsAtomicWriteU64(&vipDesc->state,
+                Buffer::BUF_VALID | Buffer::BUF_TAG_VALID);
+            g_vipBuffer->HashTableInsertCAS(newRoot.GetPageId(), vipDesc);
+        }
+    }
 
     /* Step 4. Update Btree Meta */
     BufferDesc *btrMetaBuf = INVALID_BUFFER_DESC;

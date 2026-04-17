@@ -32,6 +32,7 @@
 #include "errorcode/dstore_index_error_code.h"
 #include "tablespace/dstore_index_temp_segment.h"
 #include "undo/dstore_undo_wal.h"
+#include "buffer/dstore_vip_buffer.h"
 
 namespace DSTORE {
 

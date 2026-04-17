@@ -24,6 +24,7 @@
 #include "transaction/dstore_transaction.h"
 #include "undo/dstore_undo_zone.h"
 #include "transaction/dstore_transaction_mgr.h"
+#include "buffer/dstore_vip_buffer.h"
 
 namespace DSTORE {
 
@@ -2250,7 +2251,11 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
     while (*leafBuf != INVALID_BUFFER_DESC) {
         if (STORAGE_FUNC_FAIL(StepRightIfNeeded(leafBuf, LW_SHARED, strictlyGreaterThanKey))) {
             if (*leafBuf != INVALID_BUFFER_DESC) {
-                m_bufMgr->UnlockAndRelease(*leafBuf);
+                if (g_vipBuffer != nullptr && g_vipBuffer->IsVipBufferDesc(*leafBuf)) {
+                    /* VIP page: no unpin/release needed */
+                } else {
+                    m_bufMgr->UnlockAndRelease(*leafBuf);
+                }
             }
             m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
             return DSTORE_FAIL;
@@ -2273,9 +2278,14 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
             ErrLog(DSTORE_ERROR, MODULE_INDEX,
                     ErrMsg("Failed to binary search btrPage(%d, %u) since compare function returns null.",
                     pagePayload.GetPageId().m_fileId, pagePayload.GetPageId().m_blockId));
-            pagePayload.Drop(m_bufMgr, false);
-            m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
-            return DSTORE_FAIL;
+            if (g_vipBuffer != nullptr && g_vipBuffer->IsVipBufferDesc(*leafBuf)) {
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
+            } else {
+                pagePayload.Drop(m_bufMgr, false);
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
+            }
         }
         IndexTuple *childTuple = pagePayload.GetPage()->GetIndexTuple(childOffset);
         if (unlikely(!childTuple->IsPivot())) {
@@ -2288,13 +2298,31 @@ RetStatus BtreeScan::SearchBtreeFromInternalPage(BufferDesc *parentBuf, BufferDe
                 static_cast<int>(btrCreateXid.m_zoneId), btrCreateXid.m_logicSlotId,
                 GetBtreeSmgr()->GetSegMetaPageId().m_fileId, GetBtreeSmgr()->GetSegMetaPageId().m_blockId,
                 static_cast<int>(thrd->GetCurrentXid().m_zoneId), thrd->GetCurrentXid().m_logicSlotId));
-            pagePayload.Drop(m_bufMgr, false);
-            m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
-            return DSTORE_FAIL;
+            if (g_vipBuffer != nullptr && g_vipBuffer->IsVipBufferDesc(*leafBuf)) {
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
+            } else {
+                pagePayload.Drop(m_bufMgr, false);
+                m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
+                return DSTORE_FAIL;
+            }
         }
         PageId childPage = childTuple->GetLowlevelIndexpageLink();
 
-        *leafBuf = ReleaseOldGetNewBuf(*leafBuf, childPage, LW_SHARED);
+        uint32 currentLevel = pagePayload.GetLinkAndStatus()->level;
+        if (currentLevel > 1 && g_vipBuffer != nullptr) {
+            /* Child is internal page - route through VIP buffer */
+            if (*leafBuf != INVALID_BUFFER_DESC) {
+                if (g_vipBuffer != nullptr && g_vipBuffer->IsVipBufferDesc(*leafBuf)) {
+                    /* VIP page: no unpin/release needed */
+                } else {
+                    m_bufMgr->UnlockAndRelease(*leafBuf, BufferPoolUnlockContentFlag::DontCheckCrc());
+                }
+            }
+            *leafBuf = g_vipBuffer->Read(GetPdbId(), childPage);
+        } else {
+            *leafBuf = ReleaseOldGetNewBuf(*leafBuf, childPage, LW_SHARED);
+        }
         if (STORAGE_VAR_NULL(*leafBuf)) {
             m_currentStatus.baseBufDesc = INVALID_BUFFER_DESC;
             return DSTORE_FAIL;
